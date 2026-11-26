@@ -1,20 +1,38 @@
-// Core ASCII rendering engine using HTML5 Canvas 2D.
+// Dense organic ASCII rendering engine using HTML5 Canvas 2D.
 //
 // Two-layer architecture:
-//   Background (off-screen canvas) -- terrain tiles, redrawn only when the
-//     camera moves to a new integer tile position.
-//   Foreground (visible canvas)    -- entities, effects, and UI drawn every
-//     frame on top of a blit of the background.
+//   Background (off-screen canvas) -- static terrain tiles, redrawn only when
+//     the camera moves to a new integer tile position.
+//   Foreground (visible canvas)    -- entities, animated terrain (water),
+//     sparkles, effects, and UI drawn every frame on top of a blit of the
+//     background.
+//
+// Each game tile is rendered as a SUB_GRID of small characters (TILE_SUB_COLS
+// wide x TILE_SUB_ROWS tall) at a small font size (FONT_SIZE px), producing a
+// dense, organic ASCII art look with per-character color variation.
 //
 // Performance strategy:
 //   - Batch fillText calls by color to minimize ctx.fillStyle changes.
 //   - Cache character cell metrics; they only change on font resize.
+//   - Static terrain cached on offscreen canvas; only animated tiles and
+//     sparkles redraw each frame.
 //   - Clip drawing to visible viewport bounds.
 
 import type { Camera } from '@client/game/camera.js';
 import type { RenderableEntity } from '@client/state/game-state.js';
 import type { VisualEffect } from './effects.js';
-import { TileType, TILE_ASCII } from '@shared/types/world.js';
+import { TileType, TILE_RENDER } from '@shared/types/world.js';
+
+// ---------------------------------------------------------------------------
+// Sub-grid configuration
+// ---------------------------------------------------------------------------
+
+/** Characters per game tile horizontally. */
+const TILE_SUB_COLS = 4;
+/** Characters per game tile vertically. */
+const TILE_SUB_ROWS = 3;
+/** Font size in pixels for the dense terrain characters. */
+const FONT_SIZE = 6;
 
 /** Font configuration */
 export interface FontConfig {
@@ -23,51 +41,179 @@ export interface FontConfig {
 }
 
 const DEFAULT_FONT: FontConfig = {
-  size: 16,
+  size: FONT_SIZE,
   family: '"Courier New", Consolas, "Liberation Mono", monospace',
 };
 
+/** HUD font size -- larger so it stays readable. */
+const HUD_FONT_SIZE = 16;
+
 const BG_COLOR = '#0a0a0a';
 
+// ---------------------------------------------------------------------------
+// Deterministic hash functions for per-cell variation
+// ---------------------------------------------------------------------------
+
 /**
- * Measures and caches the exact pixel dimensions of a single character cell
- * for the configured monospace font.
+ * Fast integer hash combining two coordinates. Produces a deterministic
+ * pseudo-random 32-bit integer from (x, y).
+ */
+function hashPos(x: number, y: number): number {
+  let h = (x * 73856093) ^ (y * 19349663);
+  h = ((h >> 16) ^ h) * 0x45d9f3b;
+  h = ((h >> 16) ^ h) * 0x45d9f3b;
+  h = (h >> 16) ^ h;
+  return h >>> 0; // unsigned
+}
+
+/**
+ * Returns a float in [0, 1) from a hash value.
+ */
+function hashFloat(h: number): number {
+  return (h & 0x7fffffff) / 0x80000000;
+}
+
+/**
+ * Slightly vary a hex color by a deterministic random offset in each RGB
+ * channel. Amount is the max offset per channel (e.g. 15).
+ */
+function varyColor(baseHex: string, h: number, amount: number): string {
+  const r = parseInt(baseHex.slice(1, 3), 16);
+  const g = parseInt(baseHex.slice(3, 5), 16);
+  const b = parseInt(baseHex.slice(5, 7), 16);
+
+  // Three different offsets from the hash
+  const dr = ((h & 0xff) / 255) * amount * 2 - amount;
+  const dg = (((h >> 8) & 0xff) / 255) * amount * 2 - amount;
+  const db = (((h >> 16) & 0xff) / 255) * amount * 2 - amount;
+
+  const clamp = (v: number): number => Math.max(0, Math.min(255, Math.round(v)));
+  const rr = clamp(r + dr);
+  const gg = clamp(g + dg);
+  const bb = clamp(b + db);
+
+  return '#' + ((1 << 24) | (rr << 16) | (gg << 8) | bb).toString(16).slice(1);
+}
+
+// ---------------------------------------------------------------------------
+// Entity ASCII art sprites
+// ---------------------------------------------------------------------------
+
+interface AsciiArtSprite {
+  /** Array of rows. Each row is an array of characters (empty string = transparent). */
+  rows: string[][];
+  /** Width in sub-cells. */
+  width: number;
+  /** Height in sub-cells. */
+  height: number;
+}
+
+/**
+ * Parse a template string array into an AsciiArtSprite. Each string is a row.
+ * Spaces are treated as transparent cells.
+ */
+function parseSprite(lines: string[]): AsciiArtSprite {
+  const rows: string[][] = [];
+  let maxW = 0;
+  for (const line of lines) {
+    const row: string[] = [];
+    for (let i = 0; i < line.length; i++) {
+      row.push(line[i] === ' ' ? '' : line[i]);
+    }
+    rows.push(row);
+    if (row.length > maxW) maxW = row.length;
+  }
+  // Pad all rows to maxW
+  for (const row of rows) {
+    while (row.length < maxW) row.push('');
+  }
+  return { rows, width: maxW, height: rows.length };
+}
+
+/** Multi-character sprites for entity types. Keyed by sprite.char. */
+const ENTITY_SPRITES: Record<string, AsciiArtSprite> = {
+  '@': parseSprite([' O ', '/|\\', '/ \\']),         // Player
+  'g': parseSprite(['/\\', '00', '\\/']),             // Goblin
+  's': parseSprite([' _ ', '|#|', '|_|']),            // Skeleton
+  'o': parseSprite(['___', '(o)', '~~~']),            // Slime
+  'r': parseSprite(['<>', 'oo', '/\\']),              // Rat
+  'w': parseSprite([' /\\', '(oo)', ' ""']),          // Wolf
+  'b': parseSprite([' O ', ']|[', '/ \\']),           // Bandit
+  'T': parseSprite(['\\O/', ' | ', '/ \\']),          // Troll
+  'B': parseSprite([' O ', '[+]', '/ \\']),           // Blacksmith
+  'M': parseSprite([' O ', '[$]', '/ \\']),           // Merchant
+  'G': parseSprite([' O ', '[!]', '/ \\']),           // Guard
+};
+
+// ---------------------------------------------------------------------------
+// Sparkle characters and colors
+// ---------------------------------------------------------------------------
+
+const SPARKLE_CHARS = ['*', '+', '.', '\''];
+const SPARKLE_COLORS = ['#ffffff', '#ffffaa', '#ffff88', '#ddddff', '#aaffaa'];
+
+// ---------------------------------------------------------------------------
+// Canvas helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Measures the exact pixel dimensions of a single character cell for the
+ * configured monospace font.
  */
 function measureCell(ctx: CanvasRenderingContext2D, font: string): { width: number; height: number } {
   ctx.font = font;
-  // Use a wide sample to get a stable average, though monospace should be uniform
   const metrics = ctx.measureText('M');
   const width = metrics.width;
-  // actualBoundingBoxAscent + actualBoundingBoxDescent gives tight height.
-  // We add a small line-spacing factor for readability.
   const height = Math.ceil(
     (metrics.actualBoundingBoxAscent + metrics.actualBoundingBoxDescent) * 1.3,
   );
   return { width, height };
 }
 
+// ---------------------------------------------------------------------------
+// Renderer
+// ---------------------------------------------------------------------------
+
 export class AsciiRenderer {
-  /** Visible (foreground) canvas and context */
+  /** Visible (foreground) canvas and context. */
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
 
-  /** Off-screen (background / terrain) canvas */
+  /** Off-screen (background / static terrain) canvas. */
   private bgCanvas!: OffscreenCanvas;
   private bgCtx!: OffscreenCanvasRenderingContext2D;
 
-  /** Cell dimensions in pixels */
+  /**
+   * Tile pixel dimensions -- exposed publicly so index.ts can pass them to
+   * Camera.configure(). One game tile = TILE_SUB_COLS * subCellWidth pixels
+   * wide and TILE_SUB_ROWS * subCellHeight pixels tall.
+   */
   charWidth: number = 0;
   charHeight: number = 0;
 
-  /** Baseline offset within a cell (pixels from cell top) */
+  /** Sub-cell dimensions in pixels (the actual character cell at FONT_SIZE). */
+  private subCellWidth: number = 0;
+  private subCellHeight: number = 0;
+
+  /** Baseline offset within a sub-cell (pixels from cell top). */
   private baselineOffset: number = 0;
 
-  /** Current font config */
+  /** Current small-font config (for terrain). */
   private fontConfig: FontConfig = { ...DEFAULT_FONT };
   private fontString: string = '';
 
-  /** Track whether we have been initialized */
+  /** HUD font string (larger). */
+  private hudFontString: string = '';
+
+  /** Track whether we have been initialized. */
   private initialized: boolean = false;
+
+  /** Animation clock (ms), updated each frame via blitBackground. */
+  private animTime: number = 0;
+
+  /** Stored references for animated overlay rendering in blitBackground. */
+  private lastCamera: Camera | null = null;
+  private lastGetTile: ((x: number, y: number) => TileType | null) | null = null;
 
   /**
    * Initialize the renderer with the visible canvas element.
@@ -87,7 +233,7 @@ export class AsciiRenderer {
     this.updateFontString();
     this.measureFont();
 
-    // Create offscreen background canvas (sized to match visible canvas)
+    // Create offscreen background canvas
     this.bgCanvas = new OffscreenCanvas(canvas.width, canvas.height);
     const bgCtx = this.bgCanvas.getContext('2d', { alpha: false });
     if (!bgCtx) throw new Error('Failed to get 2d context from offscreen canvas');
@@ -99,7 +245,6 @@ export class AsciiRenderer {
 
   /**
    * Handle window resize. Updates both canvases to match the display.
-   * Should be called from a resize event handler.
    */
   resize(): void {
     const dpr = window.devicePixelRatio || 1;
@@ -151,13 +296,17 @@ export class AsciiRenderer {
   }
 
   /**
-   * Render terrain tiles to the background canvas.
-   * Only call when camera.hasMoved is true.
+   * Render static terrain tiles to the background canvas. Animated tiles
+   * (water) are drawn with a frozen frame -- the live animation overlay
+   * happens in blitBackground().
    *
-   * @param camera  Current camera state
-   * @param getTile Function that returns the tile type at a world position, or null if unknown
+   * Only call when camera.hasMoved is true.
    */
   renderTerrain(camera: Camera, getTile: (x: number, y: number) => TileType | null): void {
+    // Store references for animated overlay in blitBackground
+    this.lastCamera = camera;
+    this.lastGetTile = getTile;
+
     const ctx = this.bgCtx;
     const displayWidth = window.innerWidth;
     const displayHeight = window.innerHeight;
@@ -170,45 +319,90 @@ export class AsciiRenderer {
     ctx.textBaseline = 'top';
 
     const bounds = camera.getViewportBounds();
+    const scw = this.subCellWidth;
+    const sch = this.subCellHeight;
+    const bl = this.baselineOffset;
+    const tpw = this.charWidth;  // tile pixel width
+    const tph = this.charHeight; // tile pixel height
 
-    // Batch tiles by color to minimize fillStyle changes
-    const batches = new Map<string, Array<{ char: string; sx: number; sy: number }>>();
+    // Batch by color to minimize fillStyle changes
+    const bgBatches = new Map<string, Array<{ x: number; y: number; w: number; h: number }>>();
+    const charBatches = new Map<string, Array<{ char: string; x: number; y: number }>>();
 
     for (let wy = bounds.minRow; wy <= bounds.maxRow; wy++) {
       for (let wx = bounds.minCol; wx <= bounds.maxCol; wx++) {
         const tile = getTile(wx, wy);
         if (tile === null) continue;
 
-        const appearance = TILE_ASCII[tile];
-        if (!appearance) continue;
+        const config = TILE_RENDER[tile];
+        if (!config) continue;
 
         const screen = camera.worldToScreen(wx, wy);
 
         // Cull tiles fully outside the visible area
         if (
-          screen.x + this.charWidth < 0 ||
+          screen.x + tpw < 0 ||
           screen.x > displayWidth ||
-          screen.y + this.charHeight < 0 ||
+          screen.y + tph < 0 ||
           screen.y > displayHeight
         ) {
           continue;
         }
 
-        let batch = batches.get(appearance.color);
-        if (!batch) {
-          batch = [];
-          batches.set(appearance.color, batch);
+        // Draw background tint for the whole tile
+        if (config.bgColor) {
+          let bgBatch = bgBatches.get(config.bgColor);
+          if (!bgBatch) {
+            bgBatch = [];
+            bgBatches.set(config.bgColor, bgBatch);
+          }
+          bgBatch.push({ x: screen.x, y: screen.y, w: tpw, h: tph });
         }
-        batch.push({ char: appearance.char, sx: screen.x, sy: screen.y + this.baselineOffset });
+
+        // Render each sub-cell of the tile
+        for (let sr = 0; sr < TILE_SUB_ROWS; sr++) {
+          for (let sc = 0; sc < TILE_SUB_COLS; sc++) {
+            const cellHash = hashPos(wx * TILE_SUB_COLS + sc, wy * TILE_SUB_ROWS + sr);
+
+            // Density check: skip some cells for sparse tiles
+            if (hashFloat(cellHash) > config.density) continue;
+
+            // Pick character
+            const charIdx = cellHash % config.chars.length;
+            const ch = config.chars[charIdx];
+
+            // Pick base color and vary it
+            const colorIdx = (cellHash >>> 7) % config.colors.length;
+            const baseColor = config.colors[colorIdx];
+            const variedColor = varyColor(baseColor, cellHash >>> 3, 15);
+
+            const px = screen.x + sc * scw;
+            const py = screen.y + sr * sch;
+
+            let batch = charBatches.get(variedColor);
+            if (!batch) {
+              batch = [];
+              charBatches.set(variedColor, batch);
+            }
+            batch.push({ char: ch, x: px, y: py + bl });
+          }
+        }
       }
     }
 
-    // Draw batches
-    for (const [color, chars] of batches) {
+    // Draw background tints
+    for (const [color, rects] of bgBatches) {
       ctx.fillStyle = color;
-      for (let i = 0; i < chars.length; i++) {
-        const c = chars[i];
-        ctx.fillText(c.char, c.sx, c.sy);
+      for (const r of rects) {
+        ctx.fillRect(r.x, r.y, r.w, r.h);
+      }
+    }
+
+    // Draw characters
+    for (const [color, chars] of charBatches) {
+      ctx.fillStyle = color;
+      for (const c of chars) {
+        ctx.fillText(c.char, c.x, c.y);
       }
     }
   }
@@ -224,34 +418,45 @@ export class AsciiRenderer {
   }
 
   /**
-   * Blit the terrain background onto the foreground canvas.
-   * Call this at the start of each render frame, before drawing entities.
+   * Blit the terrain background onto the foreground canvas, then render the
+   * animated overlay (water animation + sparkles). Call this at the start of
+   * each render frame, before drawing entities.
    */
   blitBackground(): void {
+    this.animTime = performance.now();
+
     this.ctx.drawImage(
       this.bgCanvas,
       0, 0, this.bgCanvas.width, this.bgCanvas.height,
       0, 0, window.innerWidth, window.innerHeight,
     );
+
+    // Render animated terrain overlay (water) and sparkles on the foreground
+    if (this.lastCamera && this.lastGetTile) {
+      this.renderAnimatedOverlay(this.lastCamera, this.lastGetTile);
+    }
   }
 
   /**
    * Render entities on the foreground canvas with interpolation.
-   *
-   * @param camera   Current camera
-   * @param entities Array of entities to render
-   * @param alpha    Interpolation factor [0, 1) between ticks
+   * Entities are rendered as multi-character ASCII art sprites when available.
    */
   renderEntities(camera: Camera, entities: RenderableEntity[], alpha: number): void {
     const ctx = this.ctx;
     const displayWidth = window.innerWidth;
     const displayHeight = window.innerHeight;
+    const tpw = this.charWidth;
+    const tph = this.charHeight;
+    const scw = this.subCellWidth;
+    const sch = this.subCellHeight;
+    const bl = this.baselineOffset;
 
     ctx.font = this.fontString;
     ctx.textBaseline = 'top';
 
     // Batch by color
-    const batches = new Map<string, Array<{ char: string; sx: number; sy: number; bgColor?: string; bgX: number; bgY: number }>>();
+    const bgRects: Array<{ color: string; x: number; y: number; w: number; h: number }> = [];
+    const charBatches = new Map<string, Array<{ char: string; x: number; y: number }>>();
 
     for (let i = 0; i < entities.length; i++) {
       const entity = entities[i];
@@ -263,53 +468,83 @@ export class AsciiRenderer {
 
       const screen = camera.worldToScreen(ix, iy);
 
-      // Cull off-screen
+      // Cull off-screen (generous margin for multi-char sprites)
       if (
-        screen.x + this.charWidth < 0 ||
-        screen.x > displayWidth ||
-        screen.y + this.charHeight < 0 ||
-        screen.y > displayHeight
+        screen.x + tpw * 2 < 0 ||
+        screen.x - tpw > displayWidth ||
+        screen.y + tph * 2 < 0 ||
+        screen.y - tph > displayHeight
       ) {
         continue;
       }
 
-      let batch = batches.get(sprite.color);
-      if (!batch) {
-        batch = [];
-        batches.set(sprite.color, batch);
+      // Draw background highlight if sprite has one
+      if (sprite.bgColor) {
+        bgRects.push({ color: sprite.bgColor, x: screen.x, y: screen.y, w: tpw, h: tph });
       }
-      batch.push({
-        char: sprite.char,
-        sx: screen.x,
-        sy: screen.y + this.baselineOffset,
-        bgColor: sprite.bgColor,
-        bgX: screen.x,
-        bgY: screen.y,
-      });
+
+      // Try multi-character sprite
+      const artSprite = ENTITY_SPRITES[sprite.char];
+      if (artSprite) {
+        // Center the sprite on the entity's tile
+        const spritePixelW = artSprite.width * scw;
+        const spritePixelH = artSprite.height * sch;
+        const startX = screen.x + (tpw - spritePixelW) / 2;
+        const startY = screen.y + (tph - spritePixelH) / 2;
+
+        const color = sprite.color;
+        let batch = charBatches.get(color);
+        if (!batch) {
+          batch = [];
+          charBatches.set(color, batch);
+        }
+
+        for (let row = 0; row < artSprite.height; row++) {
+          for (let col = 0; col < artSprite.width; col++) {
+            const ch = artSprite.rows[row][col];
+            if (!ch) continue; // transparent cell
+            batch.push({
+              char: ch,
+              x: startX + col * scw,
+              y: startY + row * sch + bl,
+            });
+          }
+        }
+      } else {
+        // Fallback: render single character centered in tile at a larger size
+        const color = sprite.color;
+        let batch = charBatches.get(color);
+        if (!batch) {
+          batch = [];
+          charBatches.set(color, batch);
+        }
+        // Place in center of tile
+        batch.push({
+          char: sprite.char,
+          x: screen.x + tpw / 2 - scw / 2,
+          y: screen.y + tph / 2 - sch / 2 + bl,
+        });
+      }
     }
 
     // First pass: draw background highlights
-    for (const [, chars] of batches) {
-      for (let i = 0; i < chars.length; i++) {
-        const c = chars[i];
-        if (c.bgColor) {
-          ctx.fillStyle = c.bgColor;
-          ctx.fillRect(c.bgX, c.bgY, this.charWidth, this.charHeight);
-        }
-      }
+    for (const rect of bgRects) {
+      ctx.fillStyle = rect.color;
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
     }
 
     // Second pass: draw characters batched by color
-    for (const [color, chars] of batches) {
+    ctx.font = this.fontString;
+    for (const [color, chars] of charBatches) {
       ctx.fillStyle = color;
-      for (let i = 0; i < chars.length; i++) {
-        const c = chars[i];
-        ctx.fillText(c.char, c.sx, c.sy);
+      for (const c of chars) {
+        ctx.fillText(c.char, c.x, c.y);
       }
     }
 
-    // Third pass: draw entity names above them
-    ctx.font = `${Math.max(10, this.fontConfig.size - 4)}px ${this.fontConfig.family}`;
+    // Third pass: draw entity names and health bars at readable size
+    const nameFontSize = Math.max(10, HUD_FONT_SIZE - 4);
+    ctx.font = `${nameFontSize}px ${this.fontConfig.family}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
 
@@ -322,23 +557,30 @@ export class AsciiRenderer {
       const screen = camera.worldToScreen(ix, iy);
 
       if (
-        screen.x + this.charWidth < 0 ||
+        screen.x + tpw < 0 ||
         screen.x > displayWidth ||
-        screen.y + this.charHeight < 0 ||
+        screen.y + tph < 0 ||
         screen.y > displayHeight
       ) {
         continue;
       }
 
       // Name tag
-      const nameX = screen.x + this.charWidth / 2;
+      const nameX = screen.x + tpw / 2;
       const nameY = screen.y - 2;
+
+      // Semi-transparent background behind name
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+      const nameMetrics = ctx.measureText(entity.name);
+      const nameW = nameMetrics.width + 6;
+      ctx.fillRect(nameX - nameW / 2, nameY - nameFontSize, nameW, nameFontSize + 2);
+
       ctx.fillStyle = '#ffffff';
       ctx.fillText(entity.name, nameX, nameY);
 
       // Health bar if present
       if (entity.health !== undefined && entity.maxHealth !== undefined && entity.maxHealth > 0) {
-        const barWidth = this.charWidth * 2;
+        const barWidth = tpw * 1.2;
         const barHeight = 3;
         const barX = nameX - barWidth / 2;
         const barY = nameY + 1;
@@ -359,6 +601,7 @@ export class AsciiRenderer {
 
   /**
    * Render visual effects (damage numbers, particles) on the foreground canvas.
+   * Damage numbers and text effects are drawn at a larger font for readability.
    */
   renderEffects(camera: Camera, effects: readonly VisualEffect[]): void {
     if (effects.length === 0) return;
@@ -384,12 +627,14 @@ export class AsciiRenderer {
 
       // Fade out as effect ages
       const lifeRatio = effect.age / effect.maxAge;
-      const opacity = Math.max(0, 1 - lifeRatio * lifeRatio); // Ease-out fade
+      const opacity = Math.max(0, 1 - lifeRatio * lifeRatio);
 
       ctx.globalAlpha = opacity;
-      ctx.font = `${Math.round(this.fontConfig.size * effect.scale)}px ${this.fontConfig.family}`;
+      // Render effects at a readable size (HUD scale), not the tiny terrain font
+      const effectFontSize = Math.round(HUD_FONT_SIZE * effect.scale);
+      ctx.font = `bold ${effectFontSize}px ${this.fontConfig.family}`;
       ctx.fillStyle = effect.color;
-      ctx.fillText(effect.text, screen.x, screen.y + this.baselineOffset);
+      ctx.fillText(effect.text, screen.x, screen.y);
     }
 
     // Restore state
@@ -400,14 +645,15 @@ export class AsciiRenderer {
 
   /**
    * Render a simple HUD overlay (player stats) in the top-left corner.
+   * Uses a larger font for readability.
    */
   renderHUD(playerName: string, health: number, maxHealth: number, level: number, gold: number, fps: number): void {
     const ctx = this.ctx;
     const padding = 10;
-    const lineHeight = this.fontConfig.size + 4;
+    const lineHeight = HUD_FONT_SIZE + 4;
     let y = padding;
 
-    ctx.font = `${this.fontConfig.size}px ${this.fontConfig.family}`;
+    ctx.font = this.hudFontString;
     ctx.textBaseline = 'top';
     ctx.textAlign = 'left';
 
@@ -442,10 +688,168 @@ export class AsciiRenderer {
     ctx.fillText(`FPS: ${fps}`, padding, y);
   }
 
-  // -- Private helpers --
+  // =========================================================================
+  // Private helpers
+  // =========================================================================
+
+  /**
+   * Render animated tiles (water) and sparkles onto the foreground canvas.
+   * Called from blitBackground() every frame.
+   */
+  private renderAnimatedOverlay(camera: Camera, getTile: (x: number, y: number) => TileType | null): void {
+    const ctx = this.ctx;
+    const displayWidth = window.innerWidth;
+    const displayHeight = window.innerHeight;
+    const bounds = camera.getViewportBounds();
+    const scw = this.subCellWidth;
+    const sch = this.subCellHeight;
+    const bl = this.baselineOffset;
+    const tpw = this.charWidth;
+    const tph = this.charHeight;
+    const time = this.animTime;
+
+    ctx.font = this.fontString;
+    ctx.textBaseline = 'top';
+
+    // Batch animated chars and sparkles by color
+    const bgBatches = new Map<string, Array<{ x: number; y: number; w: number; h: number }>>();
+    const charBatches = new Map<string, Array<{ char: string; x: number; y: number }>>();
+
+    // Time-based animation offset (cycles every ~3 seconds)
+    const animOffset = Math.floor(time / 300);
+
+    for (let wy = bounds.minRow; wy <= bounds.maxRow; wy++) {
+      for (let wx = bounds.minCol; wx <= bounds.maxCol; wx++) {
+        const tile = getTile(wx, wy);
+        if (tile === null) continue;
+
+        const config = TILE_RENDER[tile];
+        if (!config) continue;
+
+        const screen = camera.worldToScreen(wx, wy);
+
+        // Cull tiles outside view
+        if (
+          screen.x + tpw < 0 ||
+          screen.x > displayWidth ||
+          screen.y + tph < 0 ||
+          screen.y > displayHeight
+        ) {
+          continue;
+        }
+
+        // Animated tiles: redraw them on foreground with time-shifted chars
+        if (config.animated) {
+          // Background tint
+          if (config.bgColor) {
+            let bgBatch = bgBatches.get(config.bgColor);
+            if (!bgBatch) {
+              bgBatch = [];
+              bgBatches.set(config.bgColor, bgBatch);
+            }
+            bgBatch.push({ x: screen.x, y: screen.y, w: tpw, h: tph });
+          }
+
+          for (let sr = 0; sr < TILE_SUB_ROWS; sr++) {
+            for (let sc = 0; sc < TILE_SUB_COLS; sc++) {
+              const cellHash = hashPos(wx * TILE_SUB_COLS + sc, wy * TILE_SUB_ROWS + sr);
+
+              if (hashFloat(cellHash) > config.density) continue;
+
+              // Animate: shift character index by time
+              const charIdx = (cellHash + animOffset + sr) % config.chars.length;
+              const ch = config.chars[charIdx];
+
+              const colorIdx = ((cellHash >>> 7) + animOffset) % config.colors.length;
+              const baseColor = config.colors[colorIdx];
+              const variedColor = varyColor(baseColor, cellHash >>> 3, 15);
+
+              const px = screen.x + sc * scw;
+              const py = screen.y + sr * sch;
+
+              let batch = charBatches.get(variedColor);
+              if (!batch) {
+                batch = [];
+                charBatches.set(variedColor, batch);
+              }
+              batch.push({ char: ch, x: px, y: py + bl });
+            }
+          }
+        }
+
+        // Sparkles: on any tile with sparkleChance > 0
+        if (config.sparkleChance > 0) {
+          for (let sr = 0; sr < TILE_SUB_ROWS; sr++) {
+            for (let sc = 0; sc < TILE_SUB_COLS; sc++) {
+              const cellHash = hashPos(wx * TILE_SUB_COLS + sc + 9999, wy * TILE_SUB_ROWS + sr + 7777);
+
+              // Use a time-varying check: different cells sparkle at different times
+              // Sparkle cycle: each cell has a phase, sparkles for a brief window
+              const phase = (cellHash & 0xffff) / 0x10000; // 0..1
+              const cycle = ((time / 2000) + phase) % 1.0;  // 0..1 cycling
+
+              // Sparkle if cycle is in a narrow window (creates twinkling)
+              if (cycle < config.sparkleChance * 30) {
+                // Fade in/out within the sparkle window
+                const sparkleAlpha = Math.sin(cycle / (config.sparkleChance * 30) * Math.PI);
+
+                if (sparkleAlpha > 0.1) {
+                  const sparkleChar = SPARKLE_CHARS[cellHash % SPARKLE_CHARS.length];
+                  const sparkleColor = SPARKLE_COLORS[(cellHash >>> 4) % SPARKLE_COLORS.length];
+
+                  const px = screen.x + sc * scw;
+                  const py = screen.y + sr * sch;
+
+                  // Encode alpha into color (approximate with brightened color)
+                  const alphaHex = Math.round(sparkleAlpha * 255).toString(16).padStart(2, '0');
+                  const sparkleKey = sparkleColor + alphaHex;
+
+                  let batch = charBatches.get(sparkleKey);
+                  if (!batch) {
+                    batch = [];
+                    charBatches.set(sparkleKey, batch);
+                  }
+                  batch.push({ char: sparkleChar, x: px, y: py + bl });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Draw background tints for animated tiles
+    for (const [color, rects] of bgBatches) {
+      ctx.fillStyle = color;
+      for (const r of rects) {
+        ctx.fillRect(r.x, r.y, r.w, r.h);
+      }
+    }
+
+    // Draw characters (animated tiles + sparkles)
+    for (const [colorKey, chars] of charBatches) {
+      // Handle sparkle colors with alpha suffix
+      if (colorKey.length === 9) {
+        // e.g. "#ffffffaa" -- extract alpha
+        const baseColor = colorKey.slice(0, 7);
+        const alpha = parseInt(colorKey.slice(7), 16) / 255;
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = baseColor;
+      } else {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = colorKey;
+      }
+      for (const c of chars) {
+        ctx.fillText(c.char, c.x, c.y);
+      }
+    }
+
+    ctx.globalAlpha = 1;
+  }
 
   private updateFontString(): void {
     this.fontString = `${this.fontConfig.size}px ${this.fontConfig.family}`;
+    this.hudFontString = `${HUD_FONT_SIZE}px ${this.fontConfig.family}`;
   }
 
   private measureFont(): void {
@@ -456,10 +860,14 @@ export class AsciiRenderer {
     })();
 
     const cell = measureCell(measuringCtx, this.fontString);
-    this.charWidth = cell.width;
-    this.charHeight = cell.height;
+    this.subCellWidth = cell.width;
+    this.subCellHeight = cell.height;
 
-    // Calculate baseline offset: distance from cell top to text baseline
+    // Tile pixel dimensions (what Camera sees as "char" dimensions)
+    this.charWidth = TILE_SUB_COLS * cell.width;
+    this.charHeight = TILE_SUB_ROWS * cell.height;
+
+    // Calculate baseline offset within a sub-cell
     measuringCtx.font = this.fontString;
     const m = measuringCtx.measureText('M');
     this.baselineOffset = Math.round(

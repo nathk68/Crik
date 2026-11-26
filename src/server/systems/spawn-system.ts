@@ -100,6 +100,12 @@ export class SpawnSystem {
   /** Entity IDs of monsters per chunk (for density tracking). */
   private readonly monstersByChunk = new Map<string, Set<EntityId>>();
 
+  /** Cached world spawn point (safe zone center). */
+  private worldSpawn: { x: number; y: number } | null = null;
+
+  /** Minimum distance from world spawn where monsters can exist. */
+  private static readonly SAFE_ZONE_RADIUS = 15;
+
   /**
    * Main update: spawn monsters in hot chunks, process respawn timers.
    */
@@ -219,7 +225,19 @@ export class SpawnSystem {
           const monsterSet = new Set<EntityId>();
           this.monstersByChunk.set(key, monsterSet);
 
+          // Cache world spawn for safe zone checks
+          if (!this.worldSpawn) {
+            this.worldSpawn = findSpawnPoint(worldManager);
+          }
+
           for (const sp of spawnPoints) {
+            // Don't spawn monsters inside the safe zone around world spawn
+            const dxs = sp.position.x - this.worldSpawn.x;
+            const dys = sp.position.y - this.worldSpawn.y;
+            if (Math.sqrt(dxs * dxs + dys * dys) < SpawnSystem.SAFE_ZONE_RADIUS) {
+              continue;
+            }
+
             const monsterId = this.spawnMonster(
               entityManager,
               sp.monsterType,

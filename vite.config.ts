@@ -4,8 +4,8 @@ import { resolve } from 'path';
 export default defineConfig({
   resolve: {
     alias: {
-      '@shared': resolve(__dirname, 'src/shared'),
-      '@client': resolve(__dirname, 'src/client'),
+      '@shared': resolve(import.meta.dirname, 'src/shared'),
+      '@client': resolve(import.meta.dirname, 'src/client'),
     },
   },
   server: {
