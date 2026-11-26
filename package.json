@@ -1,0 +1,25 @@
+{
+  "name": "crik",
+  "version": "0.1.0",
+  "description": "ASCII Art MMO - Medieval sandbox browser game",
+  "type": "module",
+  "scripts": {
+    "dev:client": "vite",
+    "dev:server": "tsx watch src/server/index.ts",
+    "dev": "concurrently \"npm run dev:client\" \"npm run dev:server\"",
+    "build:client": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build": "npm run build:client && npm run build:server",
+    "start": "node dist/server/index.js",
+    "test": "vitest",
+    "test:run": "vitest run",
+    "lint": "eslint src/",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": ["ascii", "mmo", "game", "medieval", "multiplayer", "websocket"],
+  "license": "MIT",
+  "private": true
+}
